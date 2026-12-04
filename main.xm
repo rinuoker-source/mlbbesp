@@ -1,14 +1,13 @@
-// main.mm — MLBB IL2CPP ESP overlay (iOS / Theos / ImGui / Metal)
-// Self-contained transparent Metal overlay window: does NOT hook the game's renderer.
-// Offsets baked from mlbb_dump.json (module UnityFramework, base 0x10d690000). Entity = ShowEntity.
-//
-//  game hooks:  ShowEntity::Unity_OnUpdate -> collect entities;  Camera::WorldToScreenPoint -> cache cam.
-//  overlay:     own UIWindow + MTKView + ImGui; touch bridge (UITouch -> ImGui) with pass-through;
-//               floating button toggles the menu; menu drives all draw options at runtime.
+// main.xm — MLBB IL2CPP ESP overlay (iOS / Theos / ImGui / Metal)  — POLL-BASED (no code hooks)
+// Non-jailbroken sideload (Lcsign) blocks inline code patching, so MSHookFunction fails while ObjC
+// IMP-swizzling (%hook) works. We therefore do NOT hook game functions: every frame we CALL the
+// il2cpp runtime (resolved via dlsym) to pull BattleManager.Instance -> ShowEntity lists, and call
+// Camera.get_main / WorldToScreenPoint directly. Offsets from mlbb_dump.json (module UnityFramework).
 
 #import <substrate.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
+#import <dlfcn.h>
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
@@ -16,7 +15,6 @@
 #import <AdSupport/AdSupport.h>
 #import <Security/Security.h>
 #import <vector>
-#import <mutex>
 #import <atomic>
 #import <cstdint>
 #import <cstdio>
@@ -28,19 +26,24 @@
 namespace off {
     static const char* IL2CPP_IMAGE = "UnityFramework";
 
-    static const uintptr_t SHOWENTITY_UPDATE_RVA = 0x16dcb78; // ShowEntity::Unity_OnUpdate(this)
-    static const uintptr_t CAM_W2S1_RVA          = 0x22de44c; // Camera::WorldToScreenPoint(Vector3)      <- we call
-    static const uintptr_t CAM_W2S2_RVA          = 0x22de2c0; // Camera::WorldToScreenPoint(Vector3,eye)  <- hook only
-    static const uintptr_t CAM_CULLINGMASK_RVA   = 0x22ddaf8; // Camera::get_cullingMask()
-    static const uintptr_t CAM_GET_MAIN_RVA      = 0x22de668; // Camera::get_main()  (fallback)
+    static const uintptr_t CAM_W2S1_RVA     = 0x22de44c; // Camera::WorldToScreenPoint(Vector3)
+    static const uintptr_t CAM_GET_MAIN_RVA = 0x22de668; // Camera::get_main()
 
-    static const uintptr_t F_POS      = 0x2a0;  // m_vUnityCachePosition (Vector3, Unity world)
-    static const uintptr_t F_HP       = 0x1ac;  // m_Hp                  (int32)
-    static const uintptr_t F_SELF     = 0x250;  // m_bSelf               (bool)
-    static const uintptr_t F_SAMECAMP = 0x2b1;  // m_bSameCampType       (bool -> ally)
-    static const uintptr_t F_DEADANIM = 0x291;  // m_bDeadAnima          (bool)
+    // BattleManager (singleton via static field "Instance")
+    static const uintptr_t BM_SHOWPLAYERS  = 0x78; // List<ShowEntity> m_ShowPlayers
+    static const uintptr_t BM_SHOWMONSTERS = 0x80; // List<ShowEntity> m_ShowMonsters
 
-    static const int32_t UI_LAYER_BIT = (1 << 5); // Unity default "UI" layer; adjust if MLBB remaps
+    // List<T> + il2cpp array layout (64-bit)
+    static const uintptr_t LIST_ITEMS  = 0x10; // List._items (T[])
+    static const uintptr_t LIST_SIZE   = 0x18; // List._size (int)
+    static const uintptr_t ARR_DATA    = 0x20; // first element of Il2CppArray
+
+    // ShowEntity fields
+    static const uintptr_t F_POS      = 0x2a0; // m_vUnityCachePosition (Vector3)
+    static const uintptr_t F_HP       = 0x1ac; // m_Hp (int32)
+    static const uintptr_t F_SELF     = 0x250; // m_bSelf (bool)
+    static const uintptr_t F_SAMECAMP = 0x2b1; // m_bSameCampType (bool)
+    static const uintptr_t F_DEADANIM = 0x291; // m_bDeadAnima (bool)
 }
 
 // ───────────────────────────── runtime settings ─────────────────────────────
@@ -49,11 +52,12 @@ struct Settings {
     bool  boxes     = true;
     bool  showHp    = true;
     bool  snaplines = false;
+    bool  monsters  = false;   // also draw jungle monsters
+    bool  debug     = false;
     float height    = 2.0f;
     float widthFac  = 0.45f;
     float boxCol[4] = {1.0f, 0.16f, 0.16f, 1.0f};
     float lineCol[4]= {1.0f, 0.85f, 0.20f, 1.0f};
-    bool  debug     = false;
 };
 static Settings g_cfg;
 static bool g_menuOpen = false;
@@ -78,6 +82,7 @@ static inline T read(uintptr_t addr) {
 }
 
 // ───────────────────────────── image base + resolver ─────────────────────────────
+static uintptr_t g_imageBase = 0;
 static uintptr_t image_base(const char* name) {
     for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
         const char* n = _dyld_get_image_name(i);
@@ -87,8 +92,92 @@ static uintptr_t image_base(const char* name) {
 }
 template <typename Fn>
 static Fn resolve(uintptr_t rva) {
-    static uintptr_t base = image_base(off::IL2CPP_IMAGE);
-    return (base && rva) ? (Fn)(base + rva) : (Fn)nullptr;
+    if (!g_imageBase) g_imageBase = image_base(off::IL2CPP_IMAGE);
+    return (g_imageBase && rva) ? (Fn)(g_imageBase + rva) : (Fn)nullptr;
+}
+
+// ───────────────────────────── il2cpp runtime API (dlsym — calls, not hooks) ─────────────────────────────
+typedef void*  (*il2cpp_domain_get_t)(void);
+typedef void*  (*il2cpp_thread_attach_t)(void*);
+typedef void** (*il2cpp_domain_get_assemblies_t)(void*, size_t*);
+typedef void*  (*il2cpp_assembly_get_image_t)(void*);
+typedef void*  (*il2cpp_class_from_name_t)(void*, const char*, const char*);
+typedef void*  (*il2cpp_class_get_field_from_name_t)(void*, const char*);
+typedef void   (*il2cpp_field_static_get_value_t)(void*, void*);
+
+static il2cpp_domain_get_t                 p_domain_get;
+static il2cpp_thread_attach_t              p_thread_attach;
+static il2cpp_domain_get_assemblies_t      p_get_assemblies;
+static il2cpp_assembly_get_image_t         p_assembly_get_image;
+static il2cpp_class_from_name_t            p_class_from_name;
+static il2cpp_class_get_field_from_name_t  p_class_get_field_from_name;
+static il2cpp_field_static_get_value_t     p_field_static_get_value;
+static bool g_il2cppReady = false;
+
+static inline void* dl(const char* s) { return dlsym(RTLD_DEFAULT, s); }
+
+static void il2cpp_init() {
+    p_domain_get                = (il2cpp_domain_get_t)                dl("il2cpp_domain_get");
+    p_thread_attach             = (il2cpp_thread_attach_t)             dl("il2cpp_thread_attach");
+    p_get_assemblies            = (il2cpp_domain_get_assemblies_t)     dl("il2cpp_domain_get_assemblies");
+    p_assembly_get_image        = (il2cpp_assembly_get_image_t)        dl("il2cpp_assembly_get_image");
+    p_class_from_name           = (il2cpp_class_from_name_t)           dl("il2cpp_class_from_name");
+    p_class_get_field_from_name = (il2cpp_class_get_field_from_name_t) dl("il2cpp_class_get_field_from_name");
+    p_field_static_get_value    = (il2cpp_field_static_get_value_t)    dl("il2cpp_field_static_get_value");
+    g_il2cppReady = p_domain_get && p_get_assemblies && p_assembly_get_image &&
+                    p_class_from_name && p_class_get_field_from_name && p_field_static_get_value;
+}
+
+static void* find_class(const char* ns, const char* name) {
+    if (!g_il2cppReady) return nullptr;
+    void* dom = p_domain_get();
+    if (!dom) return nullptr;
+    static bool attached = false;
+    if (!attached && p_thread_attach) { p_thread_attach(dom); attached = true; }
+    size_t n = 0;
+    void** as = p_get_assemblies(dom, &n);
+    if (!as) return nullptr;
+    for (size_t i = 0; i < n; ++i) {
+        void* img = p_assembly_get_image(as[i]);
+        if (!img) continue;
+        void* k = p_class_from_name(img, ns, name);
+        if (k) return k;
+    }
+    return nullptr;
+}
+
+// BattleManager.Instance (static field) -> live singleton pointer (null before/after a match)
+static void* battle_manager() {
+    static void* field = nullptr;
+    static bool  tried = false;
+    if (!tried) {
+        tried = true;
+        void* k = find_class("", "BattleManager");
+        if (k) field = p_class_get_field_from_name(k, "Instance");
+    }
+    if (!field) return nullptr;
+    void* inst = nullptr;
+    p_field_static_get_value(field, &inst);
+    return inst;
+}
+
+// ───────────────────────────── camera + projection (direct calls) ─────────────────────────────
+typedef void*   (*GetMain_t)();
+typedef Vector3 (*W2S1_t)(void* cam, Vector3 w);
+
+static void* get_camera() {
+    static GetMain_t f = resolve<GetMain_t>(off::CAM_GET_MAIN_RVA);
+    return f ? f() : nullptr;
+}
+static bool world_to_screen(void* cam, Vector3 world, float& sx, float& sy, float* zOut = nullptr) {
+    static W2S1_t f = resolve<W2S1_t>(off::CAM_W2S1_RVA);
+    if (!cam || !f) return false;
+    Vector3 s = f(cam, world);
+    if (zOut) *zOut = s.z;
+    if (s.z <= 0.0f) return false;
+    sx = s.x;
+    sy = ImGui::GetIO().DisplaySize.y - s.y;
+    return true;
 }
 
 // ───────────────────────────── entity accessors ─────────────────────────────
@@ -98,25 +187,30 @@ static inline bool    ent_self(uintptr_t e) { return read<uint8_t>(e + off::F_SE
 static inline bool    ent_ally(uintptr_t e) { return read<uint8_t>(e + off::F_SAMECAMP) != 0; }
 static inline bool    ent_dead(uintptr_t e) { return read<uint8_t>(e + off::F_DEADANIM) != 0; }
 
-// ───────────────────────────── globals ─────────────────────────────
-static std::vector<void*> activeEntities;
-static std::mutex         entMtx;
-static std::atomic<void*> g_camera{nullptr};
+// ───────────────────────────── per-frame entity rebuild (poll) ─────────────────────────────
+static std::vector<void*> g_entities;       // rebuilt each frame on the main thread
+static void* g_bmCached = nullptr;          // for debug
 
-// debug instrumentation
-static uintptr_t              g_imageBase = 0;
-static std::atomic<uint64_t>  g_entHookCalls{0};
-static std::atomic<uint64_t>  g_w2s1Calls{0};
-static std::atomic<uint64_t>  g_w2s2Calls{0};
-
-// interactive rects (points) ImGui owns this frame; the overlay window hit-tests against them
-static std::vector<ImVec4> g_hitRects;
-static std::mutex          g_rectMtx;
+static void add_list(uintptr_t listPtr) {
+    if (!valid_ptr(listPtr)) return;
+    uintptr_t items = read<uintptr_t>(listPtr + off::LIST_ITEMS);
+    int32_t   size  = read<int32_t>(listPtr + off::LIST_SIZE);
+    if (!valid_ptr(items) || size <= 0 || size > 1024) return;
+    for (int i = 0; i < size; ++i) {
+        uintptr_t e = read<uintptr_t>(items + off::ARR_DATA + (uintptr_t)i * 8);
+        if (valid_ptr(e)) g_entities.push_back((void*)e);
+    }
+}
+static void refresh_entities() {
+    g_entities.clear();
+    uintptr_t bm = (uintptr_t)battle_manager();
+    g_bmCached = (void*)bm;
+    if (!bm) return;
+    add_list(read<uintptr_t>(bm + off::BM_SHOWPLAYERS));
+    if (g_cfg.monsters) add_list(read<uintptr_t>(bm + off::BM_SHOWMONSTERS));
+}
 
 // ───────────────────────────── device identity spoof + session wipe ─────────────────────────────
-// A HW ban keys off the device fingerprint, not the account. On reset we regenerate the spoofed
-// identifiers (persisted, so one reset = one stable "new device") and drop the stored login so the
-// next launch is a clean device with a fresh login prompt.
 static NSString* g_spoofIDFV = nil;
 static NSString* g_spoofIDFA = nil;
 static bool      g_confirmReset = false;
@@ -168,89 +262,23 @@ static void wipe_cookies() {
     for (NSHTTPCookie* ck in [s.cookies copy]) [s deleteCookie:ck];
 }
 static void reset_account() {
-    spoof_regen();     // new persisted device identity
-    wipe_keychain();   // drop the app's persisted device/login tokens
-    wipe_cookies();    // drop session cookies
-
-    // OPTIONAL hard wipe of login caches — confirm the path for your build before enabling,
-    // this nukes the whole Caches dir:
-    // NSString* caches = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
-    // [[NSFileManager defaultManager] removeItemAtPath:caches error:nil];
-
-    // relaunch clean so the game re-reads the spoofed identity on next boot
+    spoof_regen();
+    wipe_keychain();
+    wipe_cookies();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ exit(0); });
 }
 
-// ───────────────────────────── game hook: ShowEntity::Unity_OnUpdate ─────────────────────────────
-static void (*orig_EntUpdate)(void* self);
-static void  hook_EntUpdate(void* self) {
-    g_entHookCalls.fetch_add(1, std::memory_order_relaxed);
-    if (self) {
-        std::lock_guard<std::mutex> lk(entMtx);
-        bool found = false;
-        for (void* e : activeEntities) if (e == self) { found = true; break; }
-        if (!found) activeEntities.push_back(self);
-    }
-    orig_EntUpdate(self);
+// ───────────────────────────── interactive hit rects ─────────────────────────────
+static std::vector<ImVec4> g_hitRects;
+static void register_rect(ImVec2 pos, ImVec2 size) { g_hitRects.push_back(ImVec4(pos.x, pos.y, size.x, size.y)); }
+static bool point_in_ui(float x, float y) {
+    for (const ImVec4& r : g_hitRects)
+        if (x >= r.x && x <= r.x + r.z && y >= r.y && y <= r.y + r.w) return true;
+    return false;
 }
 
-// ───────────────────────────── camera gate + W2S hooks ─────────────────────────────
-typedef int32_t (*GetMask_t)(void* cam);
-typedef Vector3 (*W2S1_t)(void* cam, Vector3 w);
-typedef Vector3 (*W2S2_t)(void* cam, Vector3 w, int eye);
-typedef void*   (*GetMain_t)();
-
-static Vector3 (*orig_W2S1)(void* cam, Vector3 w);
-static Vector3 (*orig_W2S2)(void* cam, Vector3 w, int eye);
-
-static bool is_world_cam(void* cam) {
-    static GetMask_t gm = resolve<GetMask_t>(off::CAM_CULLINGMASK_RVA);
-    if (!gm || !cam) return cam != nullptr;
-    int32_t mask = gm(cam);
-    return mask != 0 && (mask & ~off::UI_LAYER_BIT) != 0;
-}
-static Vector3 hook_W2S1(void* self, Vector3 w) {
-    g_w2s1Calls.fetch_add(1, std::memory_order_relaxed);
-    if (self && is_world_cam(self)) g_camera.store(self, std::memory_order_relaxed);
-    return orig_W2S1(self, w);
-}
-static Vector3 hook_W2S2(void* self, Vector3 w, int eye) {
-    g_w2s2Calls.fetch_add(1, std::memory_order_relaxed);
-    if (self && is_world_cam(self)) g_camera.store(self, std::memory_order_relaxed);
-    return orig_W2S2(self, w, eye);
-}
-static void* get_camera() {
-    if (void* c = g_camera.load(std::memory_order_relaxed)) return c;
-    static GetMain_t getmain = resolve<GetMain_t>(off::CAM_GET_MAIN_RVA);
-    return getmain ? getmain() : nullptr;
-}
-static bool world_to_screen(void* cam, Vector3 world, float& sx, float& sy) {
-    if (!cam || !orig_W2S1) return false;
-    Vector3 s = orig_W2S1(cam, world);
-    if (s.z <= 0.0f) return false;
-    sx = s.x;
-    sy = ImGui::GetIO().DisplaySize.y - s.y;   // Unity bottom-left -> ImGui top-left
-    return true;
-}
-
-// ───────────────────────────── prune dead/null ─────────────────────────────
-static void cleanup_entities() {
-    std::lock_guard<std::mutex> lk(entMtx);
-    for (size_t i = 0; i < activeEntities.size();) {
-        uintptr_t e = (uintptr_t)activeEntities[i];
-        if (!valid_ptr(e) || ent_hp(e) <= 0 || ent_dead(e)) {
-            activeEntities[i] = activeEntities.back();
-            activeEntities.pop_back();
-        } else ++i;
-    }
-}
-
-// ───────────────────────────── UI helpers ─────────────────────────────
-static void register_rect(ImVec2 pos, ImVec2 size) {
-    g_hitRects.push_back(ImVec4(pos.x, pos.y, size.x, size.y));
-}
-
+// ───────────────────────────── menu ─────────────────────────────
 static void DrawMenu() {
     if (!g_menuOpen) return;
     ImGui::SetNextWindowSize(ImVec2(330, 0), ImGuiCond_FirstUseEver);
@@ -262,6 +290,7 @@ static void DrawMenu() {
     ImGui::Checkbox("Boxes",     &g_cfg.boxes);
     ImGui::Checkbox("HP text",   &g_cfg.showHp);
     ImGui::Checkbox("Snaplines", &g_cfg.snaplines);
+    ImGui::Checkbox("Monsters",  &g_cfg.monsters);
     ImGui::Checkbox("Debug overlay", &g_cfg.debug);
     ImGui::Separator();
     ImGui::SliderFloat("Height",    &g_cfg.height,   0.5f, 5.0f, "%.2f");
@@ -271,49 +300,80 @@ static void DrawMenu() {
     ImGui::ColorEdit3("Line color", g_cfg.lineCol);
     ImGui::Separator();
 
-    int n;
-    { std::lock_guard<std::mutex> lk(entMtx); n = (int)activeEntities.size(); }
-    ImGui::Text("Entities: %d   Cam: %s", n,
-                g_camera.load(std::memory_order_relaxed) ? "locked" : "searching...");
+    ImGui::Text("il2cpp: %s  BM: %p  ents: %zu",
+                g_il2cppReady ? "ok" : "NO", g_bmCached, g_entities.size());
 
     ImGui::Separator();
     ImGui::PushStyleColor(ImGuiCol_Button,        (ImVec4)ImColor(170, 40, 40));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, (ImVec4)ImColor(210, 60, 60));
     if (!g_confirmReset) {
-        if (ImGui::Button("Reset device id + logout", ImVec2(-1, 0)))
-            g_confirmReset = true;
+        if (ImGui::Button("Reset device id + logout", ImVec2(-1, 0))) g_confirmReset = true;
     } else {
         ImGui::TextWrapped("New device id, wipes login, restarts game.");
         if (ImGui::Button("CONFIRM reset", ImVec2(-1, 0))) { g_confirmReset = false; reset_account(); }
         if (ImGui::Button("Cancel",        ImVec2(-1, 0)))   g_confirmReset = false;
     }
     ImGui::PopStyleColor(2);
-    if (g_spoofIDFV.length)
-        ImGui::TextDisabled("devid %.8s", g_spoofIDFV.UTF8String);
+    if (g_spoofIDFV.length) ImGui::TextDisabled("devid %.8s", g_spoofIDFV.UTF8String);
 
     register_rect(ImGui::GetWindowPos(), ImGui::GetWindowSize());
     ImGui::End();
 }
 
+// ───────────────────────────── debug ─────────────────────────────
+static void DrawDebug() {
+    if (!g_cfg.debug) return;
+    ImGui::SetNextWindowSize(ImVec2(540, 0), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(90, 360), ImGuiCond_FirstUseEver);
+    ImGui::Begin("ESP debug", &g_cfg.debug);
+
+    ImGui::Text("image base: 0x%llx", (unsigned long long)g_imageBase);
+    ImGui::Text("il2cpp api: %s", g_il2cppReady ? "RESOLVED" : "MISSING (exports stripped)");
+    ImGui::Text("  domain=%p assemblies=%p class_from_name=%p",
+                (void*)p_domain_get, (void*)p_get_assemblies, (void*)p_class_from_name);
+    ImGui::Text("  field_from_name=%p static_get=%p",
+                (void*)p_class_get_field_from_name, (void*)p_field_static_get_value);
+    ImGui::Text("camera get_main: %p", get_camera());
+    ImGui::Text("BattleManager.Instance: %p", g_bmCached);
+    ImGui::Text("entities tracked: %zu", g_entities.size());
+    ImGui::Separator();
+
+    void* cam = get_camera();
+    int shown = 0;
+    for (void* ptr : g_entities) {
+        if (shown >= 6) break;
+        uintptr_t e = (uintptr_t)ptr;
+        if (!valid_ptr(e)) { ImGui::Text("#%d %p INVALID", shown, ptr); ++shown; continue; }
+        Vector3 p = ent_pos(e);
+        int hp = ent_hp(e); bool slf = ent_self(e), al = ent_ally(e), dd = ent_dead(e);
+        float sx = 0, sy = 0, z = -1; bool ok = world_to_screen(cam, p, sx, sy, &z);
+        ImGui::Text("#%d self=%d ally=%d dead=%d hp=%d", shown, slf, al, dd, hp);
+        ImGui::Text("   pos %.1f %.1f %.1f | w2s %s z=%.1f scr(%.0f,%.0f)",
+                    p.x, p.y, p.z, ok ? "OK" : "--", z, sx, sy);
+        ++shown;
+    }
+    register_rect(ImGui::GetWindowPos(), ImGui::GetWindowSize());
+    ImGui::End();
+}
+
+// ───────────────────────────── ESP draw ─────────────────────────────
 static void DrawESP() {
     if (!g_cfg.enabled) return;
-    cleanup_entities();
-
     void* cam = get_camera();
     if (!cam) return;
 
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     ImGuiIO& io = ImGui::GetIO();
-    ImVec2 origin(io.DisplaySize.x * 0.5f, io.DisplaySize.y);   // snapline anchor
+    ImVec2 originPt(io.DisplaySize.x * 0.5f, io.DisplaySize.y);
 
     const ImU32 boxC  = ImGui::ColorConvertFloat4ToU32(ImVec4(g_cfg.boxCol[0],  g_cfg.boxCol[1],  g_cfg.boxCol[2],  1.0f));
     const ImU32 lineC = ImGui::ColorConvertFloat4ToU32(ImVec4(g_cfg.lineCol[0], g_cfg.lineCol[1], g_cfg.lineCol[2], 1.0f));
 
-    std::lock_guard<std::mutex> lk(entMtx);
-    for (void* ptr : activeEntities) {
+    for (void* ptr : g_entities) {
         uintptr_t e = (uintptr_t)ptr;
         if (!valid_ptr(e)) continue;
-        if (ent_self(e) || ent_ally(e)) continue;
+        if (ent_self(e) || ent_ally(e)) continue;      // enemies only
+        if (ent_hp(e) <= 0 || ent_dead(e)) continue;
 
         Vector3 feet = ent_pos(e);
         Vector3 head = { feet.x, feet.y + g_cfg.height, feet.z };
@@ -326,10 +386,8 @@ static void DrawESP() {
         float w = h * g_cfg.widthFac;
         if (h < 2.0f) continue;
 
-        if (g_cfg.snaplines)
-            dl->AddLine(origin, ImVec2(fx, fy), lineC, 1.2f);
-        if (g_cfg.boxes)
-            dl->AddRect(ImVec2(hx - w * 0.5f, hy), ImVec2(hx + w * 0.5f, fy), boxC, 0.0f, 0, 1.5f);
+        if (g_cfg.snaplines) dl->AddLine(originPt, ImVec2(fx, fy), lineC, 1.2f);
+        if (g_cfg.boxes)     dl->AddRect(ImVec2(hx - w * 0.5f, hy), ImVec2(hx + w * 0.5f, fy), boxC, 0.0f, 0, 1.5f);
         if (g_cfg.showHp) {
             char buf[48];
             snprintf(buf, sizeof(buf), "HP %d", ent_hp(e));
@@ -338,68 +396,10 @@ static void DrawESP() {
     }
 }
 
-// Debug panel: shows where the ESP pipeline breaks — hook install, call counts, camera, raw+projected coords.
-static void DrawDebug() {
-    if (!g_cfg.debug) return;
-    ImGui::SetNextWindowSize(ImVec2(520, 0), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(90, 360), ImGuiCond_FirstUseEver);
-    ImGui::Begin("ESP debug", &g_cfg.debug);
-
-    ImGui::Text("image base: 0x%llx", (unsigned long long)g_imageBase);
-    ImGui::Text("hooks installed: ent=%s  w2s1=%s  w2s2=%s",
-                orig_EntUpdate ? "OK" : "FAIL",
-                orig_W2S1 ? "OK" : "FAIL",
-                orig_W2S2 ? "OK" : "FAIL");
-    ImGui::Text("hook calls: entUpd=%llu  w2s1=%llu  w2s2=%llu",
-                (unsigned long long)g_entHookCalls.load(),
-                (unsigned long long)g_w2s1Calls.load(),
-                (unsigned long long)g_w2s2Calls.load());
-
-    void* cam = g_camera.load(std::memory_order_relaxed);
-    void* gm  = nullptr;
-    { static GetMain_t f = resolve<GetMain_t>(off::CAM_GET_MAIN_RVA); if (f) gm = f(); }
-    ImGui::Text("camera: cached=%p  get_main=%p", cam, gm);
-
-    size_t n = 0;
-    std::vector<void*> snap;
-    { std::lock_guard<std::mutex> lk(entMtx);
-      n = activeEntities.size();
-      for (size_t i = 0; i < n && i < 6; ++i) snap.push_back(activeEntities[i]); }
-    ImGui::Text("entities tracked: %zu  (showing %zu)", n, snap.size());
-    ImGui::Separator();
-
-    void* pcam = cam ? cam : gm;
-    int idx = 0;
-    for (void* ptr : snap) {
-        uintptr_t e = (uintptr_t)ptr;
-        if (!valid_ptr(e)) { ImGui::Text("#%d %p  INVALID PTR", idx, ptr); ++idx; continue; }
-
-        Vector3 p = ent_pos(e);
-        int   hp  = ent_hp(e);
-        bool  slf = ent_self(e), al = ent_ally(e), dd = ent_dead(e);
-
-        float sx = 0, sy = 0, z = -1; bool ok = false;
-        if (pcam && orig_W2S1) {
-            Vector3 s = orig_W2S1(pcam, p);
-            z = s.z;
-            if (z > 0) { ok = true; sx = s.x; sy = ImGui::GetIO().DisplaySize.y - s.y; }
-        }
-        ImGui::Text("#%d self=%d ally=%d dead=%d hp=%d", idx, slf, al, dd, hp);
-        ImGui::Text("   pos %.1f %.1f %.1f | w2s %s z=%.1f scr(%.0f,%.0f)",
-                    p.x, p.y, p.z, ok ? "OK" : "--", z, sx, sy);
-        ++idx;
-    }
-
-    register_rect(ImGui::GetWindowPos(), ImGui::GetWindowSize());
-    ImGui::End();
-}
-
-// floating button + menu + esp, and rebuild the hit-rect list for this frame.
-// Render loop and UIKit touches both run on the main thread, so register/read need no extra sync.
 static void DrawOverlayUI() {
-    { std::lock_guard<std::mutex> lk(g_rectMtx); g_hitRects.clear(); }
+    g_hitRects.clear();
+    refresh_entities();   // poll game state once per frame
 
-    // floating toggle button
     ImGui::SetNextWindowPos(ImVec2(18, 64), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(64, 64), ImGuiCond_Always);
     ImGui::Begin("##fab", nullptr,
@@ -409,16 +409,9 @@ static void DrawOverlayUI() {
     register_rect(ImGui::GetWindowPos(), ImGui::GetWindowSize());
     ImGui::End();
 
-    DrawMenu();   // registers its rect when open
-    DrawDebug();  // registers its rect when open
-    DrawESP();    // foreground draw list, no interaction
-}
-
-static bool point_in_ui(float x, float y) {
-    std::lock_guard<std::mutex> lk(g_rectMtx);
-    for (const ImVec4& r : g_hitRects)
-        if (x >= r.x && x <= r.x + r.z && y >= r.y && y <= r.y + r.w) return true;
-    return false;
+    DrawMenu();
+    DrawDebug();
+    DrawESP();
 }
 
 // ───────────────────────────── overlay: MTKView (render + touch bridge) ─────────────────────────────
@@ -426,9 +419,7 @@ static bool point_in_ui(float x, float y) {
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @end
 
-@implementation ESPMetalView {
-    double _last;
-}
+@implementation ESPMetalView { double _last; }
 - (instancetype)initWithFrame:(CGRect)frame device:(id<MTLDevice>)dev {
     self = [super initWithFrame:frame device:dev];
     if (self) {
@@ -446,7 +437,6 @@ static bool point_in_ui(float x, float y) {
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
         io.IniFilename = NULL;
-        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         ImGui::StyleColorsDark();
         ImGui::GetStyle().ScaleAllSizes(2.0f);
         io.FontGlobalScale = 2.0f;
@@ -455,7 +445,6 @@ static bool point_in_ui(float x, float y) {
     }
     return self;
 }
-
 - (void)feedTouch:(UITouch*)t down:(int)state {
     CGPoint p = [t locationInView:self];
     ImGuiIO& io = ImGui::GetIO();
@@ -498,30 +487,26 @@ static bool point_in_ui(float x, float y) {
 @interface ESPWindow : UIWindow @end
 @implementation ESPWindow
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
-    if (point_in_ui((float)point.x, (float)point.y))
-        return [super hitTest:point withEvent:event];   // over our UI -> we handle it
-    return nil;                                          // elsewhere -> fall through to the game
+    if (point_in_ui((float)point.x, (float)point.y)) return [super hitTest:point withEvent:event];
+    return nil;
 }
 @end
 
 // ───────────────────────────── bootstrap ─────────────────────────────
-static ESPWindow*     g_window;
-static ESPMetalView*  g_view;
+static ESPWindow*    g_window;
+static ESPMetalView* g_view;
 
 static void build_overlay() {
     UIWindowScene* scene = nil;
     for (UIScene* s in UIApplication.sharedApplication.connectedScenes) {
         if ([s isKindOfClass:[UIWindowScene class]] &&
-            s.activationState == UISceneActivationStateForegroundActive) {
-            scene = (UIWindowScene*)s; break;
-        }
+            s.activationState == UISceneActivationStateForegroundActive) { scene = (UIWindowScene*)s; break; }
     }
-    if (!scene) {   // scene not ready yet; retry shortly
+    if (!scene) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ build_overlay(); });
         return;
     }
-
     CGRect bounds = scene.coordinateSpace.bounds;
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 
@@ -537,24 +522,13 @@ static void build_overlay() {
     g_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     vc.view = g_view;
     g_window.rootViewController = vc;
-    g_window.hidden = NO;   // show without becoming key (game keeps first responder)
+    g_window.hidden = NO;
 }
 
-// ───────────────────────────── install ─────────────────────────────
 %ctor {
-    spoof_load();   // load/generate the persisted device identity before any read is hooked
-
-    uintptr_t base = image_base(off::IL2CPP_IMAGE);
-    g_imageBase = base;
-    if (base) {
-        MSHookFunction((void*)(base + off::SHOWENTITY_UPDATE_RVA),
-                       (void*)hook_EntUpdate, (void**)&orig_EntUpdate);
-        MSHookFunction((void*)(base + off::CAM_W2S1_RVA),
-                       (void*)hook_W2S1, (void**)&orig_W2S1);
-        MSHookFunction((void*)(base + off::CAM_W2S2_RVA),
-                       (void*)hook_W2S2, (void**)&orig_W2S2);
-    }
-    // build the overlay once the UI is up
+    spoof_load();
+    g_imageBase = image_base(off::IL2CPP_IMAGE);
+    il2cpp_init();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ build_overlay(); });
 }
