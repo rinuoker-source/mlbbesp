@@ -1,0 +1,9 @@
+Package: com.larp.mlbbesp
+Name: MLBBESP
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Mobile Legends battle overlay (boxes / hp / snaplines) with in-game ImGui menu
+Author: larp
+Maintainer: larp
+Section: Tweaks
+Depends: mobilesubstrate

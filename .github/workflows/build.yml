@@ -1,0 +1,48 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  theos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Theos
+        run: |
+          export THEOS=$HOME/theos
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          git clone --quiet --recursive https://github.com/theos/theos.git "$THEOS"
+          git clone --quiet https://github.com/theos/sdks.git "$THEOS/sdks"
+
+      - name: Fetch Dear ImGui
+        run: git clone --quiet --depth 1 https://github.com/ocornut/imgui.git imgui
+
+      - name: Build dylib
+        run: |
+          export THEOS=$HOME/theos
+          make clean
+          make package FINALPACKAGE=1
+          echo "=== built dylibs ==="
+          find .theos -name 'MLBBESP.dylib' -print
+          echo "=== packages ==="
+          ls -la packages || true
+
+      - name: Collect output
+        run: |
+          mkdir -p out
+          find .theos -name 'MLBBESP.dylib' -exec cp -f {} out/ \;
+          cp -f packages/*.deb out/ 2>/dev/null || true
+          echo "=== artifact contents ==="
+          ls -la out
+          file out/* || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MLBBESP-dylib
+          path: out/*
+          if-no-files-found: error
