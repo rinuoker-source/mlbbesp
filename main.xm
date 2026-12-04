@@ -53,6 +53,7 @@ struct Settings {
     float widthFac  = 0.45f;
     float boxCol[4] = {1.0f, 0.16f, 0.16f, 1.0f};
     float lineCol[4]= {1.0f, 0.85f, 0.20f, 1.0f};
+    bool  debug     = false;
 };
 static Settings g_cfg;
 static bool g_menuOpen = false;
@@ -101,6 +102,12 @@ static inline bool    ent_dead(uintptr_t e) { return read<uint8_t>(e + off::F_DE
 static std::vector<void*> activeEntities;
 static std::mutex         entMtx;
 static std::atomic<void*> g_camera{nullptr};
+
+// debug instrumentation
+static uintptr_t              g_imageBase = 0;
+static std::atomic<uint64_t>  g_entHookCalls{0};
+static std::atomic<uint64_t>  g_w2s1Calls{0};
+static std::atomic<uint64_t>  g_w2s2Calls{0};
 
 // interactive rects (points) ImGui owns this frame; the overlay window hit-tests against them
 static std::vector<ImVec4> g_hitRects;
@@ -178,6 +185,7 @@ static void reset_account() {
 // ───────────────────────────── game hook: ShowEntity::Unity_OnUpdate ─────────────────────────────
 static void (*orig_EntUpdate)(void* self);
 static void  hook_EntUpdate(void* self) {
+    g_entHookCalls.fetch_add(1, std::memory_order_relaxed);
     if (self) {
         std::lock_guard<std::mutex> lk(entMtx);
         bool found = false;
@@ -203,10 +211,12 @@ static bool is_world_cam(void* cam) {
     return mask != 0 && (mask & ~off::UI_LAYER_BIT) != 0;
 }
 static Vector3 hook_W2S1(void* self, Vector3 w) {
+    g_w2s1Calls.fetch_add(1, std::memory_order_relaxed);
     if (self && is_world_cam(self)) g_camera.store(self, std::memory_order_relaxed);
     return orig_W2S1(self, w);
 }
 static Vector3 hook_W2S2(void* self, Vector3 w, int eye) {
+    g_w2s2Calls.fetch_add(1, std::memory_order_relaxed);
     if (self && is_world_cam(self)) g_camera.store(self, std::memory_order_relaxed);
     return orig_W2S2(self, w, eye);
 }
@@ -252,6 +262,7 @@ static void DrawMenu() {
     ImGui::Checkbox("Boxes",     &g_cfg.boxes);
     ImGui::Checkbox("HP text",   &g_cfg.showHp);
     ImGui::Checkbox("Snaplines", &g_cfg.snaplines);
+    ImGui::Checkbox("Debug overlay", &g_cfg.debug);
     ImGui::Separator();
     ImGui::SliderFloat("Height",    &g_cfg.height,   0.5f, 5.0f, "%.2f");
     ImGui::SliderFloat("Box width", &g_cfg.widthFac, 0.15f, 1.0f, "%.2f");
@@ -327,6 +338,62 @@ static void DrawESP() {
     }
 }
 
+// Debug panel: shows where the ESP pipeline breaks — hook install, call counts, camera, raw+projected coords.
+static void DrawDebug() {
+    if (!g_cfg.debug) return;
+    ImGui::SetNextWindowSize(ImVec2(520, 0), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(90, 360), ImGuiCond_FirstUseEver);
+    ImGui::Begin("ESP debug", &g_cfg.debug);
+
+    ImGui::Text("image base: 0x%llx", (unsigned long long)g_imageBase);
+    ImGui::Text("hooks installed: ent=%s  w2s1=%s  w2s2=%s",
+                orig_EntUpdate ? "OK" : "FAIL",
+                orig_W2S1 ? "OK" : "FAIL",
+                orig_W2S2 ? "OK" : "FAIL");
+    ImGui::Text("hook calls: entUpd=%llu  w2s1=%llu  w2s2=%llu",
+                (unsigned long long)g_entHookCalls.load(),
+                (unsigned long long)g_w2s1Calls.load(),
+                (unsigned long long)g_w2s2Calls.load());
+
+    void* cam = g_camera.load(std::memory_order_relaxed);
+    void* gm  = nullptr;
+    { static GetMain_t f = resolve<GetMain_t>(off::CAM_GET_MAIN_RVA); if (f) gm = f(); }
+    ImGui::Text("camera: cached=%p  get_main=%p", cam, gm);
+
+    size_t n = 0;
+    std::vector<void*> snap;
+    { std::lock_guard<std::mutex> lk(entMtx);
+      n = activeEntities.size();
+      for (size_t i = 0; i < n && i < 6; ++i) snap.push_back(activeEntities[i]); }
+    ImGui::Text("entities tracked: %zu  (showing %zu)", n, snap.size());
+    ImGui::Separator();
+
+    void* pcam = cam ? cam : gm;
+    int idx = 0;
+    for (void* ptr : snap) {
+        uintptr_t e = (uintptr_t)ptr;
+        if (!valid_ptr(e)) { ImGui::Text("#%d %p  INVALID PTR", idx, ptr); ++idx; continue; }
+
+        Vector3 p = ent_pos(e);
+        int   hp  = ent_hp(e);
+        bool  slf = ent_self(e), al = ent_ally(e), dd = ent_dead(e);
+
+        float sx = 0, sy = 0, z = -1; bool ok = false;
+        if (pcam && orig_W2S1) {
+            Vector3 s = orig_W2S1(pcam, p);
+            z = s.z;
+            if (z > 0) { ok = true; sx = s.x; sy = ImGui::GetIO().DisplaySize.y - s.y; }
+        }
+        ImGui::Text("#%d self=%d ally=%d dead=%d hp=%d", idx, slf, al, dd, hp);
+        ImGui::Text("   pos %.1f %.1f %.1f | w2s %s z=%.1f scr(%.0f,%.0f)",
+                    p.x, p.y, p.z, ok ? "OK" : "--", z, sx, sy);
+        ++idx;
+    }
+
+    register_rect(ImGui::GetWindowPos(), ImGui::GetWindowSize());
+    ImGui::End();
+}
+
 // floating button + menu + esp, and rebuild the hit-rect list for this frame.
 // Render loop and UIKit touches both run on the main thread, so register/read need no extra sync.
 static void DrawOverlayUI() {
@@ -343,6 +410,7 @@ static void DrawOverlayUI() {
     ImGui::End();
 
     DrawMenu();   // registers its rect when open
+    DrawDebug();  // registers its rect when open
     DrawESP();    // foreground draw list, no interaction
 }
 
@@ -477,6 +545,7 @@ static void build_overlay() {
     spoof_load();   // load/generate the persisted device identity before any read is hooked
 
     uintptr_t base = image_base(off::IL2CPP_IMAGE);
+    g_imageBase = base;
     if (base) {
         MSHookFunction((void*)(base + off::SHOWENTITY_UPDATE_RVA),
                        (void*)hook_EntUpdate, (void**)&orig_EntUpdate);
