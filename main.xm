@@ -28,6 +28,7 @@ namespace off {
 
     static const uintptr_t CAM_W2S1_RVA     = 0x22de44c; // Camera::WorldToScreenPoint(Vector3)
     static const uintptr_t CAM_GET_MAIN_RVA = 0x22de668; // Camera::get_main()
+    static const uintptr_t SE_GETHP_RVA     = 0x16b7818; // ShowEntity::GetHP(this) -> int (live hp)
 
     // BattleManager (singleton via static field "Instance")
     static const uintptr_t BM_SHOWPLAYERS  = 0x78; // List<ShowEntity> m_ShowPlayers
@@ -175,14 +176,20 @@ static bool world_to_screen(void* cam, Vector3 world, float& sx, float& sy, floa
     Vector3 s = f(cam, world);
     if (zOut) *zOut = s.z;
     if (s.z <= 0.0f) return false;
-    sx = s.x;
-    sy = ImGui::GetIO().DisplaySize.y - s.y;
+    ImGuiIO& io = ImGui::GetIO();
+    float scale = io.DisplayFramebufferScale.x > 0 ? io.DisplayFramebufferScale.x : 1.0f;
+    sx = s.x / scale;                       // Unity returns pixels; ImGui draws in points
+    sy = io.DisplaySize.y - s.y / scale;    // + flip bottom-left -> top-left
     return true;
 }
 
 // ───────────────────────────── entity accessors ─────────────────────────────
+typedef int32_t (*GetHp_t)(void*);
 static inline Vector3 ent_pos(uintptr_t e)  { return read<Vector3>(e + off::F_POS); }
-static inline int32_t ent_hp(uintptr_t e)   { return read<int32_t>(e + off::F_HP); }
+static inline int32_t ent_hp(uintptr_t e)   {               // live hp via method; raw field is 0
+    static GetHp_t f = resolve<GetHp_t>(off::SE_GETHP_RVA);
+    return f ? f((void*)e) : read<int32_t>(e + off::F_HP);
+}
 static inline bool    ent_self(uintptr_t e) { return read<uint8_t>(e + off::F_SELF) != 0; }
 static inline bool    ent_ally(uintptr_t e) { return read<uint8_t>(e + off::F_SAMECAMP) != 0; }
 static inline bool    ent_dead(uintptr_t e) { return read<uint8_t>(e + off::F_DEADANIM) != 0; }
